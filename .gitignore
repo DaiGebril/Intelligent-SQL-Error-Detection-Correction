@@ -1,0 +1,52 @@
+# Secrets: never commit these
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# Generated data (keep the folders, ignore the files)
+data/logs/*
+data/datasets/*
+data/bronze/*
+data/silver/*
+data/gold/*
+!data/**/.gitkeep
+
+# IDE and notebooks
+.vscode/
+.idea/
+.ipynb_checkpoints/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Backups created by the import-fix script
+*.bak
+
+# Large data (never commit)
+data/samples/*
+!data/samples/.gitkeep
+data/external/*
+!data/external/.gitkeep
+data/datasets/*
+!data/datasets/.gitkeep
+
+# Trained ML model artifacts (stored separately)
+models/error_classifier/codebert/
+
+# Metrics written by local pipeline runs
+src/sql_agent/pipeline/silver/metrics.json
+src/sql_agent/pipeline/mining_metrics.json
+src/sql_agent/pipeline/gold/gold_metrics.json
+data/local_pipeline_metrics.json
+# API database when running without Docker (APP_DB_URL default)
+data/*.db
+data/*.db-journal

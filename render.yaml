@@ -1,0 +1,51 @@
+# Render Blueprint: the FastAPI backend and its PostgreSQL database.
+# The Next.js frontend (web/) is deployed on Vercel; see docs/deploy.md.
+#
+# Render -> New -> Blueprint -> pick this repository. It asks for the values marked
+# sync: false (the Groq key and the two account passwords) and creates the rest.
+services:
+  - type: web
+    name: sql-agent-api
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: pip install -e ".[api,sandbox]"
+    # Migrations run inside the seed script; the seed is idempotent.
+    startCommand: python -m sql_agent.api.seed && uvicorn sql_agent.api.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips "*"
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
+      - key: APP_DB_URL
+        fromDatabase:
+          name: sql-agent-db
+          property: connectionString
+      - key: JWT_SECRET
+        generateValue: true
+      - key: GROQ_API_KEY
+        sync: false
+      - key: EXPLAINER_MODEL
+        value: openai/gpt-oss-120b
+      - key: FIXER_MODEL
+        value: openai/gpt-oss-120b
+      - key: ALLOW_REGISTRATION
+        value: "true"
+      # The web app calls the API through Vercel's /api rewrite (same origin), so CORS is
+      # only needed for calling the API directly from another site.
+      - key: CORS_ORIGINS
+        value: "*"
+      - key: ADMIN_EMAIL
+        value: admin@sqlagent.dev
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: DEMO_EMAIL
+        value: demo@sqlagent.dev
+      - key: DEMO_PASSWORD
+        sync: false
+
+databases:
+  - name: sql-agent-db
+    plan: free
+    region: frankfurt
+    databaseName: sqlagent
+    user: sqlagent
