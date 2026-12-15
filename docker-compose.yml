@@ -1,0 +1,410 @@
+# Whole platform with one command:   docker compose up -d --build
+# Owner: member 2. Other members ask before changing this file.
+#
+# Before the first start: copy .env.example to .env and set SILVER_SALT and JWT_SECRET (required).
+# Then: make up   (or docker compose up -d --build) and open http://localhost
+#
+# Ports on your laptop:
+#   9092 Kafka        8081 Kafka UI       8001 validator metrics   9308 Kafka exporter
+#   5432 PostgreSQL   9000/9001 MinIO     9090 Prometheus          9091 Pushgateway
+#   80 Web app (http://localhost) and API at /api   3000 Grafana   8000 FastAPI direct (/docs, /health, /metrics)
+#   8080 Airflow (admin / admin by default)   8002 Bronze streaming metrics
+#
+# Inside Docker, services talk to Kafka at kafka:29092. From your laptop, use localhost:9092.
+#
+# Start order (enforced with depends_on + healthchecks):
+#   postgres (creates sandbox/airflow DBs and read-only roles) -> sandbox-seed, api-seed -> api -> web -> nginx
+#   kafka -> kafka-init (topics) -> validator, kafka-exporter, api, spark-bronze
+#   minio -> minio-init (buckets) -> spark-bronze, Airflow
+#   postgres -> airflow-init (DB migrate + admin user) -> airflow-scheduler, airflow-webserver
+#
+# Image tags are pinned. Exception: Chainguard publishes its free MinIO rebuild only as
+# :latest (the official MinIO images left Docker Hub in Sept 2026).
+
+# API settings shared by api and api-seed (users, reports and login tokens).
+x-api-env: &api-env
+  APP_DB_URL: postgresql+psycopg2://${POSTGRES_USER:-sqlagent}:${POSTGRES_PASSWORD:-sqlagent}@postgres:5432/${POSTGRES_DB:-sqlagent}
+  JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env (see .env.example)}
+  JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-720}
+  ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+  ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+  DEMO_EMAIL: ${DEMO_EMAIL:-}
+  DEMO_PASSWORD: ${DEMO_PASSWORD:-}
+
+x-pipeline-env: &pipeline-env
+  PROJECT_ROOT: /opt/project
+  PYTHONPATH: /opt/project/src
+  KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+  MINIO_ENDPOINT: http://minio:9000
+  MINIO_USER: ${MINIO_USER:-minioadmin}
+  MINIO_PASSWORD: ${MINIO_PASSWORD:-minioadmin}
+  GOLD_PG_DSN: postgresql://${POSTGRES_USER:-sqlagent}:${POSTGRES_PASSWORD:-sqlagent}@postgres:5432/${POSTGRES_DB:-sqlagent}
+  SILVER_SALT: ${SILVER_SALT:?Set SILVER_SALT in .env (see .env.example)}
+  PUSHGATEWAY_URL: http://pushgateway:9091
+  SPARK_MASTER: local[2]
+  HOME: /home/airflow
+
+x-airflow: &airflow
+  build:
+    context: .
+    dockerfile: Dockerfile.pipeline
+  image: sqlagent-pipeline:1.0
+  environment: &airflow-env
+    <<: *pipeline-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD:-airflow}@postgres:5432/airflow
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY:-change-me-in-env}
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags:ro
+    - ./src:/opt/project/src:ro
+    - ./data:/opt/project/data
+    - ./models:/opt/project/models
+    - ./docs/reports:/opt/project/docs/reports
+    - airflow-logs:/opt/airflow/logs
+  depends_on: &airflow-depends
+    postgres: { condition: service_healthy }
+    minio-init: { condition: service_completed_successfully }
+
+services:
+  kafka:
+    image: apache/kafka:3.9.0
+    container_name: kafka
+    ports: ["9092:9092"]
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller          # KRaft: no ZooKeeper
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENERS: INTERNAL://:29092,EXTERNAL://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"        # topics only come from topics.yaml
+    volumes: [kafka-data:/var/lib/kafka/data]
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server kafka:29092 > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+    restart: unless-stopped
+
+  kafka-init:
+    image: apache/kafka:3.9.0
+    depends_on:
+      kafka: { condition: service_healthy }
+    volumes: [./infra/kafka:/infra/kafka:ro]
+    entrypoint: ["sh", "/infra/kafka/create_topics.sh"]
+    restart: "no"
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:v0.7.2
+    ports: ["8081:8080"]
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+    depends_on:
+      kafka: { condition: service_healthy }
+
+  validator:
+    build: .
+    image: sqlagent-validator:1.0
+    command: ["python", "-m", "sql_agent.events.validator"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+    ports: ["8001:8001"]
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/metrics', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 20s
+    restart: unless-stopped
+
+  kafka-exporter:
+    image: danielqsj/kafka-exporter:v1.8.0
+    command: ["--kafka.server=kafka:29092"]
+    ports: ["9308:9308"]
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-sqlagent}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sqlagent}
+      POSTGRES_DB: ${POSTGRES_DB:-sqlagent}
+      # used once by infra/postgres/init/01_databases_and_roles.sh
+      SANDBOX_RO_PASSWORD: ${SANDBOX_RO_PASSWORD:-sandbox_ro}
+      GRAFANA_RO_PASSWORD: ${GRAFANA_RO_PASSWORD:-grafana_ro}
+      AIRFLOW_DB_PASSWORD: ${AIRFLOW_DB_PASSWORD:-airflow}
+    ports: ["5432:5432"]
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      - ./infra/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      # ready only after the init script created the sandbox and airflow databases
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB} && psql -U $${POSTGRES_USER} -d $${POSTGRES_DB} -tAc \"select 1 from pg_database where datname='airflow'\" | grep -q 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    restart: unless-stopped
+
+  # Creates the shop tables in the sandbox database and fills them with Faker data
+  # (fixed seed, idempotent). The agent runs user queries there as sandbox_ro.
+  sandbox-seed:
+    image: sqlagent-api:1.0
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    command: ["python", "-m", "sql_agent.sandbox.seed"]
+    environment:
+      SANDBOX_ADMIN_URL: postgresql://${POSTGRES_USER:-sqlagent}:${POSTGRES_PASSWORD:-sqlagent}@postgres:5432/sandbox
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: "no"
+
+  # MinIO removed its official images from Docker Hub in Sept 2026.
+  # Chainguard publishes a free rebuild of the same MinIO server.
+  minio:
+    image: cgr.dev/chainguard/minio:latest
+    user: "0:0"
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_PASSWORD:-minioadmin}
+    ports: ["9000:9000", "9001:9001"]
+    volumes: [minio-data:/data]
+    restart: unless-stopped
+
+  # Creates the 4 buckets through the S3 API (waits until MinIO answers).
+  minio-init:
+    image: amazon/aws-cli:2.22.0
+    depends_on: [minio]
+    environment:
+      AWS_ACCESS_KEY_ID: ${MINIO_USER:-minioadmin}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_PASSWORD:-minioadmin}
+      AWS_DEFAULT_REGION: us-east-1
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        n=0
+        until aws --endpoint-url http://minio:9000 s3 ls >/dev/null 2>&1; do
+          n=$$((n+1)); [ $$n -gt 60 ] && { echo "MinIO not reachable after 120 s"; exit 1; }
+          echo "waiting for MinIO"; sleep 2
+        done
+        for b in bronze silver gold quarantine; do
+          aws --endpoint-url http://minio:9000 s3 mb "s3://$$b" 2>/dev/null || echo "bucket $$b exists"
+        done
+        aws --endpoint-url http://minio:9000 s3 ls
+    restart: "no"
+
+  # Batch jobs (Silver, mining, Gold) push their metrics here; Prometheus scrapes it.
+  pushgateway:
+    image: prom/pushgateway:v1.10.0
+    ports: ["9091:9091"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9091/-/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    ports: ["9090:9090"]
+    volumes: [./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9090/-/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    depends_on: [pushgateway]
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    ports: ["3000:3000"]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      # Dashboards read Gold with the read-only role grafana_ro (SELECT only).
+      POSTGRES_DB: ${POSTGRES_DB:-sqlagent}
+      GRAFANA_RO_PASSWORD: ${GRAFANA_RO_PASSWORD:-grafana_ro}
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3000/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+    depends_on:
+      prometheus: { condition: service_started }
+      postgres: { condition: service_healthy }
+    restart: unless-stopped
+
+  # Member 6: FastAPI service (the agent over HTTP). Sends events to Kafka and runs user
+  # queries read-only in the sandbox database as sandbox_ro. Users, reports, uploaded schemas
+  # and approvals live in the "app" schema of the sqlagent database (Alembic migrations).
+  # Creates the app tables (Alembic) and the demo/admin accounts, then exits.
+  api-seed:
+    image: sqlagent-api:1.0
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    command: ["python", "-m", "sql_agent.api.seed"]
+    environment:
+      <<: *api-env
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: "no"
+
+  api:
+    image: sqlagent-api:1.0
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    ports: ["8000:8000"]
+    environment:
+      <<: *api-env
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      AGENT_PUBLISH_EVENTS: "1"
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      DB_URL: ${DB_URL:-postgresql+psycopg2://sandbox_ro:${SANDBOX_RO_PASSWORD:-sandbox_ro}@postgres:5432/sandbox}
+      SANDBOX_DB_URL: postgresql://sandbox_ro:${SANDBOX_RO_PASSWORD:-sandbox_ro}@postgres:5432/sandbox
+      ML_ENABLED: ${ML_ENABLED:-true}
+      ML_MIN_CONFIDENCE: ${ML_MIN_CONFIDENCE:-0.6}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost,http://localhost:3000}
+      ALLOW_REGISTRATION: ${ALLOW_REGISTRATION:-true}
+      RATE_LIMIT_ANALYZE: ${RATE_LIMIT_ANALYZE:-30/minute}
+      RATE_LIMIT_AUTH: ${RATE_LIMIT_AUTH:-10/minute}
+      MAX_REQUEST_BYTES: ${MAX_REQUEST_BYTES:-1048576}
+      API_AUTO_MIGRATE: "false"   # api-seed already ran the migrations
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+      sandbox-seed: { condition: service_completed_successfully }
+      api-seed: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 30s
+    restart: unless-stopped
+
+  # Web app (Next.js). Calls the API at /api through nginx, so it needs no CORS.
+  web:
+    image: sqlagent-web:1.0
+    build:
+      context: ./web
+    environment:
+      NODE_ENV: production
+    depends_on:
+      api: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/login').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 20s
+    restart: unless-stopped
+
+  # One address for everything: http://localhost  ->  / web app,  /api/ FastAPI.
+  nginx:
+    image: nginx:1.27-alpine
+    ports: ["${HTTP_PORT:-80}:80"]
+    volumes:
+      - ./infra/nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      web: { condition: service_healthy }
+      api: { condition: service_healthy }
+    restart: unless-stopped
+
+  # Bronze: Kafka valid_events -> Delta on MinIO (streaming). Same image as Airflow.
+  spark-bronze:
+    image: sqlagent-pipeline:1.0
+    build:
+      context: .
+      dockerfile: Dockerfile.pipeline
+    entrypoint: ["python", "-m", "sql_agent.pipeline.bronze.streaming_job"]
+    environment:
+      <<: *pipeline-env
+      TOPIC_VALID: valid_events
+      BRONZE_METRICS_PORT: "8002"
+      # Stop instead of silently skipping offsets that Kafka already deleted.
+      BRONZE_FAIL_ON_DATA_LOSS: "true"
+    ports: ["8002:8002"]
+    volumes:
+      - ./src:/opt/project/src:ro
+      - ./data:/opt/project/data:ro
+    depends_on:
+      kafka-init: { condition: service_completed_successfully }
+      minio-init: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8002/metrics"]
+      interval: 20s
+      timeout: 5s
+      retries: 10
+      start_period: 90s
+    restart: unless-stopped
+
+  # Airflow: one-off database migration and admin user, then scheduler + webserver.
+  airflow-init:
+    <<: *airflow
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        airflow db migrate &&
+        { airflow users create --role Admin --username "$${AIRFLOW_ADMIN_USER}" --password "$${AIRFLOW_ADMIN_PASSWORD}" \
+            --firstname Admin --lastname User --email admin@example.com || echo "admin user exists"; } &&
+        airflow dags list-import-errors
+    environment:
+      <<: *airflow-env
+      AIRFLOW_ADMIN_USER: ${AIRFLOW_ADMIN_USER:-admin}
+      AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:-admin}
+    restart: "no"
+
+  airflow-scheduler:
+    <<: *airflow
+    command: ["scheduler"]
+    depends_on:
+      <<: *airflow-depends
+      airflow-init: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8974/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+
+  airflow-webserver:
+    <<: *airflow
+    command: ["webserver"]
+    ports: ["8080:8080"]
+    depends_on:
+      <<: *airflow-depends
+      airflow-init: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+
+volumes:
+  kafka-data:
+  pg-data:
+  minio-data:
+  airflow-logs:
